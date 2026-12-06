@@ -13,9 +13,9 @@ import json
 import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
-from . import core
+from . import core, fg
 from .comm import factory as comm_factory
 from .comm import hq as comm_hq
 from .comm.crypto import CredError, KeyBook
@@ -79,6 +79,55 @@ def _factory_comm_routes(conn):
     ]
 
 
+def _query_ints(query, *names):
+    """从查询串取一个或多个整数（支持 a=1,2 与 a=1&a=2 两种写法）。"""
+    vals = []
+    for name in names:
+        for raw in query.get(name, []):
+            vals.extend(x for x in raw.split(',') if x.strip())
+    out = []
+    for v in vals:
+        try:
+            out.append(int(v))
+        except ValueError:
+            raise ValueError('问题记录号须为整数: %r' % (v,))
+    return out
+
+
+def _fg_routes(conn):
+    return [
+        ('POST', re.compile(r'^/fg/intakes$'),
+         lambda b, **g: fg.register_intake(conn, b)),
+        ('GET', re.compile(r'^/fg/intakes$'),
+         lambda b, **g: fg.list_intakes(conn)),
+        ('POST', re.compile(r'^/fg/repacks$'),
+         lambda b, **g: fg.repack(conn, b)),
+        ('GET', re.compile(r'^/fg/repacks$'),
+         lambda b, **g: fg.list_repacks(conn)),
+        ('GET', re.compile(r'^/fg/packages$'),
+         lambda b, **g: fg.list_packages(conn)),
+        ('GET', re.compile(r'^/fg/inventory$'),
+         lambda b, **g: fg.get_inventory(conn)),
+        ('GET', re.compile(r'^/fg/packages/(?P<pid>\d+)$'),
+         lambda b, pid, **g: fg.get_package(conn, int(pid))),
+        ('POST', re.compile(r'^/fg/shipments$'),
+         lambda b, **g: fg.create_shipment(conn, b)),
+        ('GET', re.compile(r'^/fg/shipments$'),
+         lambda b, **g: fg.list_shipments(conn)),
+        ('GET', re.compile(r'^/fg/shipments/(?P<sid>\d+)$'),
+         lambda b, sid, **g: fg.get_shipment(conn, int(sid))),
+        ('POST', re.compile(r'^/fg/shipments/(?P<sid>\d+)/confirm$'),
+         lambda b, sid, **g: fg.confirm_shipment(conn, int(sid), b)),
+        ('POST', re.compile(r'^/fg/problems$'),
+         lambda b, **g: fg.add_problem(conn, b)),
+        ('GET', re.compile(r'^/fg/problems$'),
+         lambda b, **g: fg.list_problems(conn)),
+        ('GET', re.compile(r'^/fg/recall$'),
+         lambda b, query, **g: fg.recall(
+             conn, _query_ints(query, 'problem_ids', 'problem_id'))),
+    ]
+
+
 def _hq_routes(conn):
     return [
         ('POST', re.compile(r'^/hq/orders$'),
@@ -104,7 +153,8 @@ def make_handler(conn, role='factory'):
     if role == 'hq':
         routes = _hq_routes(conn)
     elif role == 'factory':
-        routes = _legacy_routes(conn) + _factory_comm_routes(conn)
+        routes = _legacy_routes(conn) + _factory_comm_routes(conn) \
+            + _fg_routes(conn)
     else:
         raise ValueError('role 须为 factory 或 hq')
 
@@ -123,7 +173,9 @@ def make_handler(conn, role='factory'):
             self.wfile.write(data)
 
         def _handle(self, method):
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
+            query = parse_qs(parsed.query)
             body = {}
             if method == 'POST':
                 ln = int(self.headers.get('Content-Length') or 0)
@@ -142,7 +194,7 @@ def make_handler(conn, role='factory'):
                 with DB_LOCK:
                     try:
                         conn.execute('BEGIN IMMEDIATE')
-                        status, obj = fn(body, **mt.groupdict())
+                        status, obj = fn(body, query=query, **mt.groupdict())
                         conn.commit()
                     except core.NotFound as e:
                         conn.rollback()

@@ -81,13 +81,92 @@ python3 -m unittest test_spotink                         # 单元测试（含单
 终态 WO1：浅粉 `部分已印`（5/12）、杏黄 `已锁未印`（10）、
 荧光绿 `待重签`（色域外）；WO2 深品红 `已锁未印`（22，最小余量 1.04）。
 
-## 代码结构
+---
+
+# 成品隔离与出货召回（fg）
+
+专色印完后，库房把同一工单的印张拆开重装。系统在原服务内新增一组
+`/fg/*` 接口，办理入库、重装、占包出货、质检问题登记与召回。全部张号
+用**连续段**表达，一次开机几十万张也只按段运算，不逐张展开。
+
+## 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/fg/intakes` | 按本地开机回执入库 `{op_key,print_id,counted_sheets}`；每张回执只能一次 |
+| GET  | `/fg/intakes` | 已入库回执清单 |
+| POST | `/fg/repacks` | 重装 `{op_key,package_ids,outputs:[{segments:[{package_id,start,end}]}]}` |
+| GET  | `/fg/repacks` | 重装记录（旧包 -> 新包） |
+| GET  | `/fg/packages` | 全部纸包（在库/占包/已发货/已重装，含是否扣住） |
+| GET  | `/fg/packages/{id}` | 单包按连续段列出：包内张号段 -> 回执与原始张号段 |
+| GET  | `/fg/inventory` | 各状态包数/张数、当前扣住的包数与张数 |
+| POST | `/fg/shipments` | 登记出货单并整单占包 `{op_key,recipient,package_ids}` |
+| POST | `/fg/shipments/{id}/confirm` | 确认整单出货 `{op_key}` |
+| GET  | `/fg/shipments`、`/fg/shipments/{id}` | 出货单与收件方、包件 |
+| POST | `/fg/problems` | 质检问题 `{op_key,print_id,start,end,note?}`（原始张号段） |
+| GET  | `/fg/problems` | 问题记录清单 |
+| GET  | `/fg/recall?problem_ids=1,2` | 按一条或多条问题查召回（可重叠） |
+
+## 关键语义
+
+- **入库**：库房用本地开机回执号（`prints.id`）+ 实点成品张数登记，每张
+  回执只能入库一次；生成唯一包号纸包，张号按出机顺序 `1..N`。原开机
+  记录的用墨与委印份额不受影响（只读 `prints`）。
+- **重装**：所选旧包必须全部未发货、未被出货单占用；`outputs` 按新包实际
+  叠放顺序给出从旧包取出的连续张号段（段内顺序保持、首尾都含）。一次重装
+  必须用完所有选中旧包、每张恰好出现一次；旧包退出库存（`state=repacked`），
+  新包用新包号。可把被隔离包里的干净段取出单独成包。
+- **按段追溯**：`fg_segments` 同时保存包内张号段与对应回执的原始张号段，
+  查询包件即可看出它对应哪次开机的哪些原始张号。
+- **占包/出货**：出货单指定收件方与一组现存纸包，登记后整单占包（`reserved`），
+  确认时整单 `shipped` 并保留包件与收件方记录。含问题纸张的包不能占包或发货。
+- **隔离**：质检按已入库回执 + 原始张号范围登记问题。任何**当前纸包**（在库或
+  被待发单占用）只要含其中一张就整包扣住；重装后按新包实际张号重新判定
+  （脏段新包仍扣住，干净段新包放行）。命中待发单中任一包 -> 该单作废
+  （`state=void`）并释放整单所占的包；已确认发货保留，转入召回历史。
+- **召回**：`GET /fg/recall` 列出当前受影响包、包内问题张号段与对应原始张号段，
+  以及历史出货单、收件方、受影响包与张数。多条问题可重叠，包内按张号区间求并集，
+  同一张只计一次。
+- **并发定序**：质检登记与出货确认同时办理时，先登记问题则该单不能确认发货
+  （作废后 `confirm` 409），先确认发货则该单必须出现在召回结果中。
+- **原子与幂等**：所有写操作带办理号 `op_key`，同号同内容重放返回原结果，
+  同号改内容 409。每个请求在 `BEGIN IMMEDIATE` 事务内执行，非法/冲突操作
+  整体回滚，不留半成品；重启后出货与隔离事实仍在。
+- **张数规模**：问题/取纸段都按闭区间存储与计算，几十万张的开机只产生少量
+  段行，办理与查询不按总张数展开。
+
+## 本地可复跑样例
+
+```bash
+python3 demo_finished_goods.py          # 自动起服务、跑完收掉
+# 或手动起服务后只发请求：
+python3 run_server.py --db /tmp/fg.db --port 8093
+python3 demo_finished_goods.py http://127.0.0.1:8093
+```
+
+剧情覆盖：回执入库 -> 一次重装（混合取纸段、旧包退出）-> 一包确认出货、
+两包占住待发单 -> 质检登记中间蹭脏段、整包扣住并作废待发单 -> 拆开问题包，
+干净段重新占包发货 -> 补登重叠问题后按多条问题查召回（同一张只计一次）->
+重送/改内容、重启后复查。
+
+## 代码结构（新增）
+
+```
+spotink/fg.py                成品入库/重装/占包出货/问题隔离/召回（fg_* 表）
+test_fg.py                   成品隔离与召回单元测试
+demo_finished_goods.py       本地真实 HTTP 样例（含重启与幂等复查）
+```
+
+---
+
+# 专色委印份额办理（comm）
 
 ```
 spotink/solver.py   两阶段单纯形法 + 控制网联合配方搜索（区间插值 LP）
-spotink/store.py    SQLite 表结构（prints/consumed 只增不改）
+spotink/store.py    SQLite 表结构（prints/consumed 只增不改，fg_* 成品事实）
 spotink/core.py     签出/开机/撤测/重测/换批/查询（开机含委印份额闸口）
-spotink/server.py   HTTP 层（每请求一事务 + 全局写锁，hq/factory 两角色）
+spotink/server.py   HTTP 层（每请求一事务 + 全局写锁，hq/factory 两角色，/fg 成品接口）
+spotink/fg.py       成品入库/重装/占包出货/质检隔离与召回
 spotink/comm/       委印份额办理（见下）
   crypto.py         可信节点密钥簿 + HMAC-SHA256 凭据签名/来源链核验
   schema.py         印厂 comm_* 表、总部 hq_* 表
@@ -96,13 +175,12 @@ spotink/comm/       委印份额办理（见下）
 run_server.py       入口（--role hq|factory --node-id --keybook）
 sample.py           数值样例（真实 HTTP 调用，含断言）
 demo_commission.py  三节点委印剧情（真实 HTTP，离线/乱序/重送/竞争）
+demo_finished_goods.py  成品隔离与出货召回剧情（真实 HTTP，含重启/幂等）
 test_spotink.py     单元测试（单纯形法 vs 顶点枚举对拍 300 组随机 LP）
 test_commission.py  委印单元测试（双库/凭据链/离线/乱序/幂等/并发/重启）
+test_fg.py          成品隔离与召回单元测试（重装/扣住/作废/召回去重/重启）
 ```
 
----
-
-# 专色委印份额办理（comm）
 
 总部登记**单色委印单**（固定色值允许盒 + 总量，正整数克），把份额分批
 拨给印厂；各印厂与总部**独立运行、各用自己的数据库**，离线期间凭签名

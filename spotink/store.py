@@ -100,6 +100,91 @@ CREATE TABLE IF NOT EXISTS reports(
     data TEXT NOT NULL,            -- JSON 诊断与结果（含无解原因）
     created TEXT NOT NULL
 );
+
+-- ---------------------------------------------------------------------------
+-- 成品隔离与出货召回（fg_*）
+--
+-- 张号一律用“连续段”表达（张号段首尾都包含），办理与查询都不按总张数
+-- 逐张展开。三种张号坐标系：
+--   * 开机原始张号：prints.id 所指那次开机的第 1..counted_sheets 张；
+--   * 包内张号：纸包自己的第 1..sheets 张（每次入库/重装都从 1 重新编）；
+--   * fg_segments 同时保存 local_start/local_end 与 origin_start/origin_end，
+--     因此任意当前包都能按连续段看出它对应哪次开机的哪些原始张号。
+-- 重装会生成新包号、旧包退出库存（state=repacked），但旧包段保留，便于追溯。
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS fg_intakes(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    print_id INTEGER NOT NULL UNIQUE,  -- 本地开机 prints.id（回执），只能入库一次
+    counted_sheets INTEGER NOT NULL,   -- 库房实点成品张数（正整数）
+    package_id INTEGER NOT NULL,
+    op_key TEXT NOT NULL UNIQUE,
+    created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fg_packages(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    package_no TEXT NOT NULL UNIQUE,   -- 唯一包号，如 PKG-000001
+    sheets INTEGER NOT NULL,           -- 包内张数（张号 1..sheets）
+    state TEXT NOT NULL,               -- in_stock / reserved / shipped / repacked
+    origin TEXT NOT NULL,              -- intake / repack
+    intake_id INTEGER,
+    repack_id INTEGER,
+    shipment_id INTEGER,               -- 占包/出货单
+    created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fg_segments(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    package_id INTEGER NOT NULL,
+    local_start INTEGER NOT NULL,      -- 包内张号段（含首尾）
+    local_end INTEGER NOT NULL,
+    print_id INTEGER NOT NULL,         -- 对应哪次开机
+    origin_start INTEGER NOT NULL,     -- 开机原始张号段（含首尾）
+    origin_end INTEGER NOT NULL,
+    src_package_id INTEGER,            -- 重装时直接取纸的旧包（入库为空）
+    created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fg_repacks(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    op_key TEXT NOT NULL UNIQUE,
+    created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fg_repack_inputs(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repack_id INTEGER NOT NULL,
+    package_id INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fg_shipments(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    op_key TEXT NOT NULL UNIQUE,
+    recipient TEXT NOT NULL,
+    state TEXT NOT NULL,               -- pending / shipped / void
+    created TEXT NOT NULL,
+    confirmed TEXT,
+    voided TEXT,
+    void_reason TEXT
+);
+CREATE TABLE IF NOT EXISTS fg_shipment_packages(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    shipment_id INTEGER NOT NULL,
+    package_id INTEGER NOT NULL,
+    package_no TEXT NOT NULL,
+    sheets INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fg_problems(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    op_key TEXT NOT NULL,
+    print_id INTEGER NOT NULL,         -- 已入库的开机回执
+    origin_start INTEGER NOT NULL,     -- 原始张号段（含首尾）
+    origin_end INTEGER NOT NULL,
+    note TEXT,
+    created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fg_idem(
+    op_key TEXT PRIMARY KEY,
+    request_hash TEXT NOT NULL,
+    status INTEGER NOT NULL,
+    response TEXT NOT NULL,
+    created TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_points_net ON points(net_id);
 CREATE INDEX IF NOT EXISTS idx_tri_net ON triangles(net_id);
 CREATE INDEX IF NOT EXISTS idx_targets_wo ON targets(wo_id);
@@ -108,6 +193,10 @@ CREATE INDEX IF NOT EXISTS idx_alloc_batch ON allocations(batch_id, state);
 CREATE INDEX IF NOT EXISTS idx_alloc_recipe ON allocations(recipe_id, state);
 CREATE INDEX IF NOT EXISTS idx_prints_target ON prints(target_id);
 CREATE INDEX IF NOT EXISTS idx_reports_wo ON reports(wo_id, id);
+CREATE INDEX IF NOT EXISTS idx_fg_pkg_state ON fg_packages(state, id);
+CREATE INDEX IF NOT EXISTS idx_fg_seg_pkg ON fg_segments(package_id, local_start);
+CREATE INDEX IF NOT EXISTS idx_fg_seg_print ON fg_segments(print_id, origin_start);
+CREATE INDEX IF NOT EXISTS idx_fg_problem_print ON fg_problems(print_id);
 """
 
 

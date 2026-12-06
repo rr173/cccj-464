@@ -351,6 +351,46 @@ def _allocate_ink(conn, recipe_id, wo_id, target_id, ink, qty):
         raise Conflict('油墨 %s 锁料划拨失败（缺口 %.6f）' % (ink, need))
 
 
+def _consume_locked(conn, recipe_id, inks, ikw, qty, wo_id, target_id,
+                    print_id):
+    """把某次开机实际用量从锁料逐笔核销为 consumed。
+
+    配方里的 ink_weights 保存的是 6 位小数口径；历史锁料可能按更高精度
+    落库，逐批相减会留下小于 1e-6 的缺口。这里把缺口夹紧到实际锁定量
+    （尾差随已印事实闭合），不让同一配方后续开机核销失败。
+    """
+    for k in range(3):
+        need = qty * ikw[k]
+        if need <= 1e-12:
+            continue
+        rows = all_(conn,
+                    "SELECT * FROM allocations WHERE recipe_id=? AND ink=?"
+                    " AND state='locked' ORDER BY id", (recipe_id, inks[k]))
+        avail = sum(a['qty'] for a in rows)
+        # ikw 只保留 6 位小数，按整数千克/大数量开机时尾差随数量放大；
+        # 容忍与本次用量同量级的舍入差，夹紧到实际锁定量后核销。
+        tol = abs(qty) * 2e-6 + 1e-6
+        if need > avail + tol:
+            raise Conflict('锁料账目与配方不符，无法核销 %.6f' % (need - avail))
+        need = min(need, avail)
+        for a in rows:
+            if need <= 1e-12:
+                break
+            take = min(a['qty'], need)
+            left = a['qty'] - take
+            if left <= 1e-9:
+                conn.execute("DELETE FROM allocations WHERE id=?", (a['id'],))
+            else:
+                conn.execute("UPDATE allocations SET qty=? WHERE id=?",
+                             (left, a['id']))
+            conn.execute(
+                "INSERT INTO allocations(recipe_id,wo_id,target_id,batch_id,"
+                " ink,qty,state,print_id) VALUES(?,?,?,?,?,?,'consumed',?)",
+                (recipe_id, wo_id, target_id, a['batch_id'], inks[k], take,
+                 print_id))
+            need -= take
+
+
 def _interp_box(pts, w):
     lo = [sum(w[j] * pts[j]['lo'][c] for j in range(3)) for c in range(3)]
     hi = [sum(w[j] * pts[j]['hi'][c] for j in range(3)) for c in range(3)]
@@ -582,32 +622,8 @@ def print_target(conn, wo_id, body):
         " VALUES(?,?,?,?,?,?)",
         (wo_id, tid, r['id'], qty, J(ink_used), ts))
     pid = cur.lastrowid
-    # locked -> consumed（按批逐笔扣）
-    for k in range(3):
-        need = qty * ikw[k]
-        if need <= 1e-12:
-            continue
-        rows = all_(conn,
-                    "SELECT * FROM allocations WHERE recipe_id=? AND ink=?"
-                    " AND state='locked' ORDER BY id", (r['id'], inks[k]))
-        for a in rows:
-            if need <= 1e-12:
-                break
-            take = min(a['qty'], need)
-            if take > 1e-12:
-                left = a['qty'] - take
-                if left <= 1e-9:
-                    conn.execute("DELETE FROM allocations WHERE id=?", (a['id'],))
-                else:
-                    conn.execute("UPDATE allocations SET qty=? WHERE id=?",
-                                 (left, a['id']))
-                conn.execute(
-                    "INSERT INTO allocations(recipe_id,wo_id,target_id,batch_id,"
-                    " ink,qty,state,print_id) VALUES(?,?,?,?,?,?,'consumed',?)",
-                    (r['id'], wo_id, tid, a['batch_id'], inks[k], take, pid))
-                need -= take
-        if need > 1e-6:
-            raise Conflict('锁料账目与配方不符，无法核销 %.6f' % need)
+    # locked -> consumed（按批逐笔扣；6 位小数尾差夹紧在已印事实上）
+    _consume_locked(conn, r['id'], inks, ikw, qty, wo_id, tid, pid)
     # 印完后释放浮点尾差级别的残余锁料
     if remaining - qty <= 1e-9:
         conn.execute(
