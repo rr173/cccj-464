@@ -3,6 +3,11 @@
 
 多工单同时锁料/撤测时，依据与用量在同一事务内生效（BEGIN IMMEDIATE），
 已作出的开机结果重查一致（prints/consumed 只增不改）。
+
+角色：
+- role=factory（默认，兼容旧用法）：原配色/工单接口 + 印厂委印接口；
+- role=hq：总部核账接口（不含本地配色/工单接口）。
+两类节点各自连接自己的 SQLite 库，节点间只交换签名凭据。
 """
 import json
 import re
@@ -11,12 +16,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 from . import core
+from .comm import factory as comm_factory
+from .comm import hq as comm_hq
+from .comm.crypto import CredError, KeyBook
 
 DB_LOCK = threading.RLock()
 
 
-def make_handler(conn):
-    routes = [
+def _legacy_routes(conn):
+    return [
         ('POST', re.compile(r'^/nets$'),
          lambda b, **g: core.create_net(conn, b)),
         ('GET', re.compile(r'^/nets$'),
@@ -50,6 +58,55 @@ def make_handler(conn):
         ('POST', re.compile(r'^/workorders/(?P<wid>\d+)/print$'),
          lambda b, wid, **g: core.print_target(conn, int(wid), b)),
     ]
+
+
+def _factory_comm_routes(conn):
+    return [
+        ('POST', re.compile(r'^/comm/allocations/import$'),
+         lambda b, **g: comm_factory.import_allocation(conn, b)),
+        ('POST', re.compile(r'^/comm/bindings$'),
+         lambda b, **g: comm_factory.bind_target(conn, b)),
+        ('POST', re.compile(r'^/comm/transfers/redeem$'),
+         lambda b, **g: comm_factory.redeem_transfer(conn, b)),
+        ('POST', re.compile(r'^/comm/handoffs$'),
+         lambda b, **g: comm_factory.issue_handoff(conn, b)),
+        ('GET', re.compile(r'^/comm/shares$'),
+         lambda b, **g: comm_factory.get_shares(conn)),
+        ('GET', re.compile(r'^/comm/handoffs$'),
+         lambda b, **g: comm_factory.get_handoffs(conn)),
+        ('GET', re.compile(r'^/comm/outbox$'),
+         lambda b, **g: comm_factory.get_outbox(conn)),
+    ]
+
+
+def _hq_routes(conn):
+    return [
+        ('POST', re.compile(r'^/hq/orders$'),
+         lambda b, **g: comm_hq.create_order(conn, b)),
+        ('GET', re.compile(r'^/hq/orders$'),
+         lambda b, **g: comm_hq.list_orders(conn)),
+        ('GET', re.compile(r'^/hq/orders/(?P<oid>\d+)$'),
+         lambda b, oid, **g: comm_hq.get_order(conn, int(oid))),
+        ('POST', re.compile(r'^/hq/allocations$'),
+         lambda b, **g: comm_hq.allocate(conn, b)),
+        ('POST', re.compile(r'^/hq/intake$'),
+         lambda b, **g: comm_hq.ingest(conn, b)),
+        ('POST', re.compile(r'^/hq/reprocess$'),
+         lambda b, **g: comm_hq.reprocess(conn)),
+        ('GET', re.compile(r'^/hq/pending$'),
+         lambda b, **g: comm_hq.list_pending(conn)),
+        ('GET', re.compile(r'^/hq/events$'),
+         lambda b, **g: comm_hq.list_events(conn)),
+    ]
+
+
+def make_handler(conn, role='factory'):
+    if role == 'hq':
+        routes = _hq_routes(conn)
+    elif role == 'factory':
+        routes = _legacy_routes(conn) + _factory_comm_routes(conn)
+    else:
+        raise ValueError('role 须为 factory 或 hq')
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
@@ -90,6 +147,9 @@ def make_handler(conn):
                     except core.NotFound as e:
                         conn.rollback()
                         status, obj = 404, {'error': str(e)}
+                    except CredError as e:
+                        conn.rollback()
+                        status, obj = 422, {'error': '凭据核验失败: %s' % e}
                     except core.Conflict as e:
                         conn.rollback()
                         status, obj = 409, {'error': str(e)}
@@ -108,11 +168,22 @@ def make_handler(conn):
     return Handler
 
 
-def serve(db_path, host, port):
+def serve(db_path, host, port, role='factory', node_id=None, keybook_path=None):
     from .store import connect
     conn = connect(db_path)
-    server = ThreadingHTTPServer((host, port), make_handler(conn))
-    print('专色周转后端已启动: http://%s:%d  (db=%s)' % (host, port, db_path))
+    if node_id and keybook_path:
+        book = KeyBook.load(keybook_path, node_id)
+        if role == 'hq':
+            comm_hq.init_node(conn, book)
+        else:
+            comm_factory.init_node(conn, book)
+    elif role in ('hq',) or node_id or keybook_path:
+        raise ValueError('委印节点必须同时提供 --node-id 与 --keybook')
+    server = ThreadingHTTPServer(
+        (host, port), make_handler(conn, role))
+    tag = '总部核账' if role == 'hq' else '印厂'
+    print('专色周转后端[%s]已启动: http://%s:%d  (db=%s, node=%s)'
+          % (tag, host, port, db_path, node_id or 'legacy'))
     try:
         server.serve_forever()
     except KeyboardInterrupt:

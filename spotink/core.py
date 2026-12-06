@@ -518,10 +518,52 @@ def sign_work_order(conn, wo_id, body):
 def print_target(conn, wo_id, body):
     wo = _get_wo(conn, wo_id)
     tid = body.get('target_id')
-    qty = float(body.get('qty', 0))
     t = _get_target(conn, tid)
     if t['wo_id'] != wo_id:
         raise ValueError('目标不属于该工单')
+
+    # 受管委印目标：原开机入口同样不能绕过份额检查。
+    # 委印计量为正整数克（1kg=1000g）；非受管目标完全按原方式办理。
+    comm_plan = None
+    try:
+        from .comm import factory as comm_factory
+        from .store import get_node_ctx
+    except ImportError:
+        comm_factory = None
+        get_node_ctx = None
+    if (comm_factory is not None and get_node_ctx is not None
+            and get_node_ctx(conn) is not None):
+        binding = comm_factory.binding_for_target(conn, tid)
+        if binding is not None:
+            op_key = body.get('op_key')
+            if not op_key:
+                raise ValueError('受管委印目标开机需要办理号 op_key')
+            grams = body.get('grams')
+            if grams is None and body.get('qty') is not None:
+                # 兼容原口径：整千克数可直接换算
+                qf = float(body['qty'])
+                if abs(qf * 1000 - round(qf * 1000)) > 1e-9:
+                    raise ValueError('受管委印目标开机须用正整数克 grams')
+                grams = int(round(qf * 1000))
+            # 规范化后再比对办理号内容（grams/qty 两种传法同内容等价）
+            body = dict(body)
+            body['grams'] = grams
+            replayed = comm_factory.replay_print(conn, op_key)
+            if replayed is not None:
+                from .comm.crypto import digest as _digest
+                if replayed['request_hash'] != _digest(body):
+                    raise Conflict(
+                        '办理号 %s 已用于不同内容，拒绝办理' % op_key)
+                import json as _json
+                return replayed['status'], _json.loads(replayed['response'])
+            # 份额预检（不写数据；真正扣减与本地事实同事务落库）
+            comm_plan = comm_factory.prepare_managed_print(conn, tid, grams)
+            qty = grams / 1000.0
+        else:
+            qty = float(body.get('qty', 0))
+    else:
+        qty = float(body.get('qty', 0))
+
     r = _active_recipe(conn, tid)
     if not r:
         raise Conflict('目标 %s 未签出有效配方，不能开机' % tid)
@@ -571,9 +613,16 @@ def print_target(conn, wo_id, body):
         conn.execute(
             "UPDATE allocations SET state='released' WHERE recipe_id=?"
             " AND state='locked' AND qty < 1e-6", (r['id'],))
-    return 200, {'print_id': pid, 'target_id': tid, 'qty': r6(qty),
-                 'ink_used': ink_used,
-                 'work_order': get_work_order(conn, wo_id)[1]}
+    result = {'print_id': pid, 'target_id': tid, 'qty': r6(qty),
+              'ink_used': ink_used,
+              'work_order': get_work_order(conn, wo_id)[1]}
+    # 受管目标：实印回执、墨耗（上面的核销）与份额扣减同一事务生效
+    if comm_plan is not None:
+        order_id, parts = comm_plan
+        _, receipt = comm_factory.managed_print_record(
+            conn, op_key, body, order_id, tid, pid, body['grams'], parts)
+        result['commission'] = receipt
+    return 200, result
 
 
 # ---------------------------------------------------------------------------

@@ -86,9 +86,100 @@ python3 -m unittest test_spotink                         # 单元测试（含单
 ```
 spotink/solver.py   两阶段单纯形法 + 控制网联合配方搜索（区间插值 LP）
 spotink/store.py    SQLite 表结构（prints/consumed 只增不改）
-spotink/core.py     签出/开机/撤测/重测/换批/查询
-spotink/server.py   HTTP 层（每请求一事务 + 全局写锁）
-run_server.py       入口
+spotink/core.py     签出/开机/撤测/重测/换批/查询（开机含委印份额闸口）
+spotink/server.py   HTTP 层（每请求一事务 + 全局写锁，hq/factory 两角色）
+spotink/comm/       委印份额办理（见下）
+  crypto.py         可信节点密钥簿 + HMAC-SHA256 凭据签名/来源链核验
+  schema.py         印厂 comm_* 表、总部 hq_* 表
+  factory.py        印厂：拨付导入/绑定/开机扣份额/转出冻结/离线接收
+  hq.py             总部：登记/拨付/乱序摄入/待核查续办/核账
+run_server.py       入口（--role hq|factory --node-id --keybook）
 sample.py           数值样例（真实 HTTP 调用，含断言）
+demo_commission.py  三节点委印剧情（真实 HTTP，离线/乱序/重送/竞争）
 test_spotink.py     单元测试（单纯形法 vs 顶点枚举对拍 300 组随机 LP）
+test_commission.py  委印单元测试（双库/凭据链/离线/乱序/幂等/并发/重启）
 ```
+
+---
+
+# 专色委印份额办理（comm）
+
+总部登记**单色委印单**（固定色值允许盒 + 总量，正整数克），把份额分批
+拨给印厂；各印厂与总部**独立运行、各用自己的数据库**，离线期间凭签名
+凭据继续开机、互相转交或回交，总部事后按实印与明确收回的余量核账。
+
+## 启动三节点（各一个进程、各一个 SQLite 库）
+
+先准备共享密钥簿（只模拟可信节点，人工分发）：
+
+```bash
+echo '{"hq":"k-hq","f1":"k-f1","f2":"k-f2"}' > /tmp/keys.json
+python3 run_server.py --role hq      --db /tmp/hq.db --port 8090 \
+        --node-id hq --keybook /tmp/keys.json     # 总部核账
+python3 run_server.py --role factory --db /tmp/f1.db --port 8091 \
+        --node-id f1 --keybook /tmp/keys.json     # 甲厂（本地原系统+份额）
+python3 run_server.py --role factory --db /tmp/f2.db --port 8092 \
+        --node-id f2 --keybook /tmp/keys.json     # 乙厂
+python3 demo_commission.py                        # 一键跑完完整剧情
+```
+
+不带 `--role/--node-id/--keybook` 时仍是原来的单机配色服务，旧接口不变。
+
+## 关键语义与需求落点
+
+- **绑定**：委印单只能绑定本地一项**尚未开机、允许盒相同**的工单专色；
+  一项本地专色只绑一张委印单，一厂在同一委印单只用这一项
+  （`POST /comm/bindings`，三条唯一性都在库内约束）。
+- **开机双闸口、同事务生效**：受管目标走原 `/workorders/{id}/print`
+  入口也强制份额检查，必须同时满足本地“先签后开机/锁料核销”和该厂持有
+  份额；实印回执、墨耗核销、份额扣减在同一个 `BEGIN IMMEDIATE` 事务里
+  一起生效或一起回滚。计量用正整数克 `grams`（1kg=1000g，整千克也可
+  用原 `qty`）。非受管目标完全按原方式办理。
+- **转出办成即冻结**：`POST /comm/handoffs` 一旦返回，发送方台账
+  `sent_grams` 立即增加，重启或收方无应答都不回滚。转出按来源凭据拆成
+  若干**份额子凭据（slice）**，内嵌父凭据原文并由转出方签名，收方在
+  总部、原转出方都离线时也能凭密钥簿核验整条来源链。
+- **一次性接收**：凭据 `cred_id` 全链唯一 + 库内 UNIQUE，指定收方
+  `POST /comm/transfers/redeem` 只能接收一次；收方可随即再转出，链可
+  多跳，环/重放/克数不闭合一律拒收。
+- **总部乱序核账**：`POST /hq/intake` 批量接收迟到、乱序、重送的记录。
+  来源（合法拨付/转交链）未齐的置 `pending` 待核查；任何新记录到达都会
+  自动重放全部 pending，依据补齐即续办。实印核实后写入只增不改的
+  `hq_prints`，**永久计入已印**；回交核实后份额进入总部可再拨池。
+- **不可双花**：所有动用都落在具体来源凭据行上（`used/sent/returned`
+  克数），写入前校验该行余量；同一份额不能同时实印、回收或被另一厂使用。
+- **办理号幂等**：所有新写操作携带 `op_key`；同号同内容重放返回原结果，
+  同号改内容 409 拒绝。总部事件可用 `event_uid` 去重，重送沿用原结论。
+- **重启续办**：全部状态在 SQLite 落库，进程重启后冻结的份额、待核查
+  记录、办理号缓存都在，可继续办理。
+
+## HTTP 用法一览
+
+### 总部（role=hq）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/hq/orders` | 登记委印单 `{op_key,name,box_lo/box_hi 或 center/tol,total_grams}` |
+| POST | `/hq/allocations` | 拨付 `{op_key,order_id,factory,grams}`，返回可人工递送的签名凭据 |
+| POST | `/hq/intake` | 批量接收 `{records:[{event_uid?,credential}]}`，逐笔 verified/pending/rejected |
+| POST | `/hq/reprocess` | 主动重放待核查记录 |
+| GET  | `/hq/orders/{id}` | 已确认实印/在途/可再拨/待核查/各笔实印的厂与本地回执 |
+| GET  | `/hq/pending`、`/hq/events` | 待核查记录、全部事件流水 |
+
+### 印厂（role=factory，同时保留全部原配色/工单接口）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/comm/allocations/import` | 导入总部拨付凭据 |
+| POST | `/comm/bindings` | 绑定本地工单专色 `{op_key,order_id,target_id}` |
+| POST | `/comm/transfers/redeem` | 离线核验并一次性接收转交凭据 |
+| POST | `/comm/handoffs` | 转出/回交 `{op_key,order_id,kind:transfer\|return,to_node,grams}` |
+| POST | `/workorders/{id}/print` | 原开机入口；受管目标须带 `op_key`+正整数 `grams` |
+| GET  | `/comm/shares`、`/comm/handoffs`、`/comm/outbox` | 厂内可用份额、交接结果、待回传记录 |
+
+## 核账口径（`GET /hq/orders/{id}`）
+
+- `confirmed_printed_grams`：已确认实印（永久事实）；
+- `outstanding_grams`：已拨但尚未确认实印或收回（各厂持有中的量）；
+- `reallocatable_grams`：可再拨 = 订单未拨出量 + 已回交且总部持有的量；
+- 恒等式：`总量 = 可再拨 + 在途 + 已确认实印`（回收持有的部分计入可再拨）。

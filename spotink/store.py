@@ -112,11 +112,27 @@ CREATE INDEX IF NOT EXISTS idx_reports_wo ON reports(wo_id, id);
 
 
 def connect(path):
-    conn = sqlite3.connect(path, check_same_thread=False)
+    conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
+    # 多连接并发写时等待写锁而不是立即 OperationalError
+    conn.execute("PRAGMA busy_timeout=30000")
     conn.executescript(SCHEMA)
     return conn
+
+
+# 委印节点身份按连接注册（sqlite3.Connection 是 C 类型，不能挂自定义属性）。
+# 直接以连接对象为键（字典持有其引用，连接存活期间键稳定且不会与别的连接
+# 混淆）；进程重启后由 init_node 重新注册。
+_NODE_CTX = {}
+
+
+def set_node_ctx(conn, book):
+    _NODE_CTX[conn] = book
+
+
+def get_node_ctx(conn):
+    return _NODE_CTX.get(conn)
 
 
 def J(obj):
