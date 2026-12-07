@@ -555,12 +555,19 @@ def sign_work_order(conn, wo_id, body):
 # 开机（只增不改的事实）
 # ---------------------------------------------------------------------------
 
-def print_target(conn, wo_id, body):
+def print_target(conn, wo_id, body, via_shift=False):
     wo = _get_wo(conn, wo_id)
     tid = body.get('target_id')
     t = _get_target(conn, tid)
     if t['wo_id'] != wo_id:
         raise ValueError('目标不属于该工单')
+
+    # 班内受管印机守卫：已纳入班次排产的印机，其开机必须走 /shift/report
+    # 班表报工；shift 报工内部以 via_shift=True 调用本函数。未开班或印机
+    # 未登记（未受管印机）时完全按原方式办理。
+    if not via_shift:
+        from . import shift as _shift
+        _shift.guard_legacy_print(conn, tid)
 
     # 受管委印目标：原开机入口同样不能绕过份额检查。
     # 委印计量为正整数克（1kg=1000g）；非受管目标完全按原方式办理。

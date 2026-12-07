@@ -15,7 +15,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import core, fg
+from . import core, fg, shift
 from .comm import factory as comm_factory
 from .comm import hq as comm_hq
 from .comm.crypto import CredError, KeyBook
@@ -128,6 +128,35 @@ def _fg_routes(conn):
     ]
 
 
+def _shift_routes(conn):
+    return [
+        ('POST', re.compile(r'^/shift$'),
+         lambda b, **g: shift.open_shift(conn, b)),
+        ('GET', re.compile(r'^/shift$'),
+         lambda b, **g: shift.get_shift(conn)),
+        ('GET', re.compile(r'^/shift/schedule$'),
+         lambda b, **g: shift.get_shift(conn)),
+        ('GET', re.compile(r'^/shift/plan$'),
+         lambda b, **g: shift.get_shift(conn)),
+        ('POST', re.compile(r'^/shift/clock$'),
+         lambda b, **g: shift.advance_clock(conn, b)),
+        ('POST', re.compile(r'^/shift/batches$'),
+         lambda b, **g: shift.register_batch(conn, b)),
+        ('POST', re.compile(r'^/shift/batches/(?P<bid>\d+)/cancel$'),
+         lambda b, bid, **g: shift.cancel_batch(conn, int(bid), b)),
+        ('POST', re.compile(r'^/shift/downtimes$'),
+         lambda b, **g: shift.add_downtime(conn, b)),
+        ('POST', re.compile(r'^/shift/washes$'),
+         lambda b, **g: shift.add_wash_times(conn, b)),
+        ('POST', re.compile(r'^/shift/report$'),
+         lambda b, **g: shift.report_work(conn, b)),
+        ('GET', re.compile(r'^/shift/reports$'),
+         lambda b, **g: shift.list_reports(conn)),
+        ('POST', re.compile(r'^/shift/compare$'),
+         lambda b, **g: shift.compare_arrangements(conn, b)),
+    ]
+
+
 def _hq_routes(conn):
     return [
         ('POST', re.compile(r'^/hq/orders$'),
@@ -154,7 +183,7 @@ def make_handler(conn, role='factory'):
         routes = _hq_routes(conn)
     elif role == 'factory':
         routes = _legacy_routes(conn) + _factory_comm_routes(conn) \
-            + _fg_routes(conn)
+            + _fg_routes(conn) + _shift_routes(conn)
     else:
         raise ValueError('role 须为 factory 或 hq')
 

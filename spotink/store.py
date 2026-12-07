@@ -185,6 +185,86 @@ CREATE TABLE IF NOT EXISTS fg_idem(
     response TEXT NOT NULL,
     created TEXT NOT NULL
 );
+
+-- ---------------------------------------------------------------------------
+-- 班次排产与报工（shift_*）
+--
+-- 只办理一个班次（shift_state 单行 id=1）。时间用从 0 开始的整数格，
+-- 区间 [start,end) 包含开始格、不含结束格；班次最多 24 格、3 台印机、
+-- 8 个批次。班表不持久化编排结果，每次查询/报工都按当前状态（登记、
+-- 取消、补登停用、时钟、已报工实际占用）用确定性编排器重算；
+-- shift_reports 只保存已报工的洗车/开机事实（视为按登记工时做完）。
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS shift_state(
+    id INTEGER PRIMARY KEY CHECK (id=1),
+    slots INTEGER NOT NULL DEFAULT 24,        -- 本班总格数（<=24），时间边界 0..slots
+    clock INTEGER NOT NULL DEFAULT 0,          -- 调度员推进的现场时钟（当前开始格）
+    created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS shift_presses(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT NOT NULL UNIQUE,                -- 印机代号，等于控制网 nets.press
+    name TEXT,
+    initial_color TEXT NOT NULL,              -- 开班初始色组
+    sort_order INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS shift_washes(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    press_code TEXT,                          -- NULL=全班次通用有向工时；非空=单机覆盖
+    from_color TEXT NOT NULL,
+    to_color TEXT NOT NULL,
+    slots INTEGER NOT NULL                    -- 该有向洗车工时（正整数格）
+);
+CREATE TABLE IF NOT EXISTS shift_downtimes(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    press_code TEXT NOT NULL,
+    start INTEGER NOT NULL,                   -- [start,end)
+    end INTEGER NOT NULL,
+    note TEXT,
+    created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS shift_batches(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    seq INTEGER NOT NULL,                     -- 登记先后（=id 顺序，冗余便于排序）
+    target_id INTEGER NOT NULL UNIQUE,        -- 同一目标本班只能登记一批
+    press_code TEXT NOT NULL,                 -- 取该工单控制网已指定的印机
+    name TEXT,
+    qty REAL NOT NULL,                        -- 本次开机用量（kg，排产不扣量）
+    grams INTEGER,                            -- 受管委印目标的正整数克计量（可选）
+    color TEXT NOT NULL,                      -- 该批色组
+    duration INTEGER NOT NULL,                -- 连续印刷工时（格，不可拆分）
+    earliest INTEGER NOT NULL,                -- 最早开机格（印刷开始）
+    deadline INTEGER NOT NULL,                -- 最晚完工格（印刷结束 <= deadline 算按时）
+    priority INTEGER NOT NULL DEFAULT 0,      -- 越大优先级越高
+    state TEXT NOT NULL DEFAULT 'registered', -- registered / cancelled / printed
+    created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS shift_reports(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    op_key TEXT NOT NULL UNIQUE,              -- 洗车/开机报工办理号
+    batch_id INTEGER NOT NULL REFERENCES shift_batches(id),
+    kind TEXT NOT NULL,                       -- wash / print
+    press_code TEXT NOT NULL,
+    start INTEGER NOT NULL,                   -- 班表所列开始格（报工时 clock==start）
+    end INTEGER NOT NULL,                     -- start + 登记工时
+    duration INTEGER NOT NULL,
+    color_from TEXT,                          -- 洗车前色组（print 为空）
+    color_to TEXT NOT NULL,                   -- 洗成/本批色组
+    print_id INTEGER,                         -- 开机成功后的 prints.id 回执
+    detail TEXT NOT NULL DEFAULT '{}',        -- JSON：墨耗/委印回执等实绩
+    created TEXT NOT NULL,
+    UNIQUE(batch_id, kind)                    -- 每批每类动作只能报工一次
+);
+CREATE TABLE IF NOT EXISTS shift_idem(
+    op_key TEXT PRIMARY KEY,
+    request_hash TEXT NOT NULL,
+    status INTEGER NOT NULL,
+    response TEXT NOT NULL,
+    created TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_shift_batches_state ON shift_batches(state, priority);
+CREATE INDEX IF NOT EXISTS idx_shift_reports_press ON shift_reports(press_code, start);
+CREATE INDEX IF NOT EXISTS idx_shift_dt_press ON shift_downtimes(press_code);
 CREATE INDEX IF NOT EXISTS idx_points_net ON points(net_id);
 CREATE INDEX IF NOT EXISTS idx_tri_net ON triangles(net_id);
 CREATE INDEX IF NOT EXISTS idx_targets_wo ON targets(wo_id);

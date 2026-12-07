@@ -159,14 +159,126 @@ demo_finished_goods.py       本地真实 HTTP 样例（含重启与幂等复查
 
 ---
 
+# 班次排产与报工（shift）
+
+多台专色印机共用**一组洗车工**。系统在原服务内新增 `/shift/*` 接口：
+调度员登记班次场地与批次、推进现场时钟、随时查班表（每项洗车/印刷的
+起止格、实绩与未排入批次）；机长照班表在开始格报洗车/开机，报工走原有
+配方、锁料与委印份额闸口。纯标准库，表为 `shift_*`，与原表同库同事务。
+
+## 运行与本地样例
+
+```bash
+python3 -m unittest test_shift            # 23 个单元测试（含调度完备性对拍思路）
+python3 demo_shift.py                     # 自动起服务（端口 8094）、跑完含重启收掉
+# 或手动起服务后只发请求：
+python3 run_server.py --db /tmp/shift.db --port 8094
+python3 demo_shift.py http://127.0.0.1:8094
+```
+
+`demo_shift.py` 真实 HTTP 剧情覆盖两条必演主线：
+
+1. **两台机争用洗车组**：P1/P2 初始都是 K 组，两批都要 K→R（有向工时
+   2 格）；唯一洗车组把两笔洗车串行成 P1 `[0,2)`、P2 `[2,4)`，印刷分别
+   `[2,5)`、`[4,6)`；按格推进时钟报工，同办理号重送取同一回执、改内容
+   409，受管印机的原 `/workorders/{id}/print` 入口被 409 守卫挡住。
+2. **已报洗车批次取消、同色后批照表开机**：P1 上 C1 的 R→B 洗车
+   `[5,7)` 报工后 C1 取消；已报洗车作为实绩保留、P1 处于 B 组；后来的
+   C2 同为 B 组，班表不再排洗车，印刷 `[7,9)` 直接报工成功并生成
+   `prints` 回执与墨耗。
+
+另覆盖：停用与已报占用重叠 409、时钟推进后陈旧开始格不能补报、
+重启后班表/色组/办理号缓存仍在。
+
+## 领域口径
+
+- **一个班次**（`shift_state` 单行）：从 0 开始的整数时间格，最多 24 格；
+  最多 3 台印机、8 个批次。区间 `[start,end)` 含开始格、不含结束格；
+  洗车与印刷都不可拆分，工时均为正整数格。
+- **印机与色组**：开班登记每机代号（必须等于控制网 `nets.press`）、
+  初始色组、班内停用区间，以及**有向**洗车工时 `(from_color,to_color,slots)`
+  （可按机登记覆盖全班通用矩阵）。批次印机不由批次填写，而取其工单控制网
+  已指定的印机；未登记为受管印机的控制网不能登记批次。
+- **批次**：对应一个未印完的工单专色（`target_id` 唯一，同一目标本班
+  只能一批），注明本次开机用量 `qty`（kg，排产不提前扣量）、色组、
+  连续印刷工时 `duration`、最早开机格 `earliest`、最晚完工格 `deadline`、
+  优先级 `priority`（整数，越大越高；同优先级按登记先后）。印刷结束格
+  `end <= deadline` 即按时，**恰好到期算按时**。
+- **资源规则**：每台印机同一时间只干一项活；洗车同时占用印机与唯一
+  洗车组（所有洗车区间全局互不重叠）。改色组必须在该批开印前按该机
+  **当前色组直接**洗到该批色组（查有向工时，不经过中间色）；同色直接
+  印；空等、停机、印刷都不改变色组，只有已报工洗车改变现场色组。
+- **编排目标**：班表不持久化编排结果，每次查询/变动/报工/时钟推进都按
+  当前状态确定性重算。选批按 `(优先级降序, 登记先后升序)` 做字典序
+  最大化：贪心保证第一项排入情况有差异的高优先批次优先保住（可行性由
+  “每机批次顺序全排列 + 链上最早放置 + 槽位回溯兜底”的完备搜索判定）；
+  排入集合相同时任取满足规则的班表，本实现返回确定性规范解。未排入批次
+  带 `reason`（窗口不足/缺少有向洗车工时/印机与洗车组争用）。
+- **状态与报工**：`shift_reports` 只增保存已报工洗车/开机事实（办理号
+  唯一、每批每类动作至多一条），视为按登记工时做完，实际占用区间与
+  `prints.id` 开机回执保留。报工必须在**当前班表所列开始格**办理
+  （`clock == item.start`，可在同一格连续办理多项互不冲突的操作；
+  请求可带回 `start` 做一致性校验）；时钟只能向前推进，错过的开始格
+  不能补报。
+- **取消/停用交错**：可取消尚未开机（无 print 报工）的批次——即使它的
+  洗车已报工：取消后该批退出编排，但已报洗车的色组效果与占用保留，
+  惠及后续同色批次；仅安排未报的洗车没有任何效果。补登停用区间不得与
+  任何已报工实际占用重叠，且开始格不得早于当前时钟。所有 HTTP 请求在
+  `BEGIN IMMEDIATE` + 全局写锁内串行，交错结果可按一个实际受理顺序解释。
+- **正式开机闸口**：班次开机报工内部以班表路径调用
+  `core.print_target(via_shift=True)`，仍须满足已有有效配方、锁料核销与
+  委印份额规则；只有开机成功才写 `shift_reports` 印刷实绩并回链
+  `prints.id`，原有墨耗、委印扣量与本班开机实绩同一事务生效。班内
+  已登记印机（受管印机）的原 `/workorders/{id}/print` 入口由
+  `core.print_target` 守卫拒绝（409，提示走 `/shift/report`）；未登记
+  印机继续按原方式开机。
+- **幂等与重启**：所有写操作带 `op_key`（`shift_idem`），同号同内容
+  重放返回原结果，同号改内容 409；全部状态在 SQLite，重启后班表、
+  实绩、现场色组与办理号缓存均可继续使用。
+
+## HTTP 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/shift` | 开班 `{op_key,slots?:24,presses:[{press,name?,initial_color}],wash_times:[{press??,from_color,to_color,slots}],downtimes?:[{press,start,end,note?}]}` |
+| GET | `/shift`（或 `/shift/schedule`、`/shift/plan`） | 当前时钟/印机当前色组/全部批次与每项洗车印刷起止格、状态、实绩、未排入批次、优先级排名 |
+| POST | `/shift/clock` | 推进现场时钟 `{op_key,slot}`（只能向前，0..slots） |
+| POST | `/shift/batches` | 登记批次 `{op_key,target_id,qty,grams?,color,duration,earliest,deadline,priority,name?}` |
+| POST | `/shift/batches/{id}/cancel` | 取消未开机批次 `{op_key}`（已报洗车允许） |
+| POST | `/shift/downtimes` | 补登未来停用 `{op_key,press,start,end,note?}`（不得压已报占用） |
+| POST | `/shift/washes` | 追加/更新有向洗车工时 `{op_key,wash_times:[...]}`（可带 `press`） |
+| POST | `/shift/report` | 报工 `{op_key,batch_id,kind:'wash'\|'print',start?,grams?}`；开机成功回链 prints/委印回执 |
+| GET | `/shift/reports` | 全部已报工洗车/开机实绩 |
+| POST | `/shift/compare` | 按字典序比较两份安排 `{op_key?,plan_a:<id列表或班表>,plan_b:...}` |
+
+`GET /shift` 返回的每个动作项形如
+`{key:"wash:3"|"print:3", kind, batch_id, press_code, start, end, duration,
+color_from, color_to, status:"planned"|"reported", report_id?, print_id?}`；
+批次视图含 `planned_wash/planned_print/actuals/on_time/placed/unplaced_reason`，
+顶层 `unplaced` 给出未排入批次与原因，`ranking` 给出字典序排名。
+
+## 代码结构（新增）
+
+```
+spotink/shift.py             班次表结构使用 store.SCHEMA 的 shift_* 表；
+                             开班/登记/时钟/取消/停用/报工/比较 + 确定性编排器
+                             （每机顺序枚举 + 最早放置 + 槽位回溯完备兜底）与原入口守卫
+test_shift.py                23 个单元测试（规则/争用/优先级/报工/取消/停用/
+                             委印贯通/重启/进程内 HTTP）
+demo_shift.py                本地真实 HTTP 样例（两车争洗车组 + 取消后同色续开 + 重启）
+```
+
+---
+
 # 专色委印份额办理（comm）
 
 ```
 spotink/solver.py   两阶段单纯形法 + 控制网联合配方搜索（区间插值 LP）
 spotink/store.py    SQLite 表结构（prints/consumed 只增不改，fg_* 成品事实）
 spotink/core.py     签出/开机/撤测/重测/换批/查询（开机含委印份额闸口）
-spotink/server.py   HTTP 层（每请求一事务 + 全局写锁，hq/factory 两角色，/fg 成品接口）
+spotink/server.py   HTTP 层（每请求一事务 + 全局写锁，hq/factory 两角色，/fg 与 /shift 接口）
 spotink/fg.py       成品入库/重装/占包出货/质检隔离与召回
+spotink/shift.py    班次排产与报工（shift_* 表、确定性编排器、时钟/报工/取消/停用/比较、原入口守卫）
 spotink/comm/       委印份额办理（见下）
   crypto.py         可信节点密钥簿 + HMAC-SHA256 凭据签名/来源链核验
   schema.py         印厂 comm_* 表、总部 hq_* 表
@@ -176,9 +288,11 @@ run_server.py       入口（--role hq|factory --node-id --keybook）
 sample.py           数值样例（真实 HTTP 调用，含断言）
 demo_commission.py  三节点委印剧情（真实 HTTP，离线/乱序/重送/竞争）
 demo_finished_goods.py  成品隔离与出货召回剧情（真实 HTTP，含重启/幂等）
+demo_shift.py       班次排产报工剧情（两车争洗车组、取消后同色续开、重启）
 test_spotink.py     单元测试（单纯形法 vs 顶点枚举对拍 300 组随机 LP）
 test_commission.py  委印单元测试（双库/凭据链/离线/乱序/幂等/并发/重启）
 test_fg.py          成品隔离与召回单元测试（重装/扣住/作废/召回去重/重启）
+test_shift.py       班次排产报工单元测试（编排/优先级/报工闸口/委印/HTTP/重启）
 ```
 
 
